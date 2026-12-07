@@ -24,9 +24,7 @@ use hashbrown::HashMap;
 use openobserve_api_common::extractors::Headers;
 use openobserve_core::{auth::UserEmail, traces};
 use search::datafusion::udf::{
-    gen_ai_message_udf::{
-        GEN_AI_FIRST_USER_MESSAGE_UDF_NAME, GEN_AI_TURN_REQUEST_UDF_NAME, truncate_message,
-    },
+    json_array_udf::{JSON_ARRAY_FIRST_UDF_NAME, JSON_ARRAY_FROM_LAST_UDF_NAME},
     str_in_set_udf::{STR_IN_SET_SEPARATOR, STR_IN_SET_UDF_NAME},
 };
 use search_service as SearchService;
@@ -363,7 +361,6 @@ pub async fn get_latest_sessions(
         &stream_name,
         &session_ids,
         summary_scope.as_deref(),
-        read_rules.first_message_chars(),
         &validated,
     );
     req.query.from = 0;
@@ -1048,8 +1045,8 @@ fn build_session_trace_details_sql(
             (
                 // Cut at the scan: a turn's prompt carries the whole conversation so far.
                 format!(
-                    "FIRST_VALUE({GEN_AI_TURN_REQUEST_UDF_NAME}(gen_ai_input_messages) \
-                     ORDER BY start_time ASC) FILTER (WHERE {present})"
+                    "FIRST_VALUE({} ORDER BY start_time ASC) FILTER (WHERE {present})",
+                    turn_request_expr("gen_ai_input_messages")
                 ),
                 // The page picks the session agent's harness patterns from its turns' agents.
                 format!("{} as agent_name, ", trace_agent_expr(present)),
@@ -1120,8 +1117,9 @@ fn build_session_trace_details_sql(
     } else {
         let first_msg_clause = if validated.has_input_messages {
             format!(
-                "FIRST_VALUE({GEN_AI_TURN_REQUEST_UDF_NAME}(llm_input) ORDER BY start_time ASC) \
-                 FILTER (WHERE llm_input IS NOT NULL AND llm_input != '')"
+                "FIRST_VALUE({} ORDER BY start_time ASC) \
+                 FILTER (WHERE llm_input IS NOT NULL AND llm_input != '')",
+                turn_request_expr("llm_input")
             )
         } else {
             "''".to_string()
@@ -1309,6 +1307,26 @@ fn trace_agent_expr(message_present: &str) -> String {
              FILTER (WHERE gen_ai_agent_name IS NOT NULL AND gen_ai_agent_name != '')\
              )"
     )
+}
+
+/// The roles a user's message carries; LangChain names it `human`.
+const USER_ROLES: [&str; 2] = ["user", "human"];
+
+/// The prompt's first user message as a one-message prompt, or the prompt whole when it has
+/// none: readers parse the shape they already know, and no prompt shape loses its text.
+fn first_user_message_expr(column: &str) -> String {
+    let picks = USER_ROLES.map(|role| {
+        format!("'[' || {JSON_ARRAY_FIRST_UDF_NAME}({column}, 'role', '{role}') || ']'")
+    });
+    format!("COALESCE({}, {column})", picks.join(", "))
+}
+
+/// The prompt from its last user message on, or the prompt whole when it has none. A turn's
+/// first prompt carries the conversation so far; its last user message is the turn's request.
+fn turn_request_expr(column: &str) -> String {
+    let cuts = USER_ROLES
+        .map(|role| format!("{JSON_ARRAY_FROM_LAST_UDF_NAME}({column}, 'role', '{role}')"));
+    format!("COALESCE({}, {column})", cuts.join(", "))
 }
 
 /// A trace's usage: the sum over its LLM-call spans, or over its agent spans when those
@@ -1730,12 +1748,10 @@ fn latest_session_sort_expressions(
 }
 
 /// `trace_scope` is a predicate naming the sessions' traces; without it every trace is grouped.
-/// `first_message_chars` cuts the first user message; zero keeps all of it.
 fn build_latest_sessions_sql(
     stream_name: &str,
     session_ids: &[String],
     trace_scope: Option<&str>,
-    first_message_chars: usize,
     validated: &super::schema_compat::ValidatedLlmSchema,
 ) -> String {
     let session_id_col = validated.columns.session_id;
@@ -1809,16 +1825,16 @@ fn build_latest_sessions_sql(
             "gen_ai_usage_cost_net_cache_impact",
         )
         .selects();
-    // The prompt is cut to its first user message at the scan: aggregating it whole would
-    // hold megabytes of conversation per trace in the hash table.
+    // Only the prompt's first user message is aggregated: the prompt whole would hold
+    // megabytes of conversation per trace in the hash table.
     let (first_message_expr, session_first_message_expr) = if validated.has_input_messages {
         let present = format!("{input_messages_col} IS NOT NULL AND {input_messages_col} != ''");
         (
             format!(
-                "FIRST_VALUE({GEN_AI_FIRST_USER_MESSAGE_UDF_NAME}({input_messages_col}, \
-                 {first_message_chars}) ORDER BY start_time ASC) \
+                "FIRST_VALUE({} ORDER BY start_time ASC) \
                  FILTER (WHERE {present}) as gen_ai_input_messages, \
-                 min(start_time) FILTER (WHERE {present}) as first_message_time"
+                 min(start_time) FILTER (WHERE {present}) as first_message_time",
+                first_user_message_expr(input_messages_col)
             ),
             // A first message span without a user message still names the session's first.
             "FIRST_VALUE(gen_ai_input_messages ORDER BY first_message_time ASC, trace_id ASC) \
@@ -1921,16 +1937,6 @@ impl SessionReadRules {
             title: config.session_title,
         }
     }
-
-    /// How much of the first user message the summary query keeps; zero keeps all of it.
-    /// Harness text is hidden before the cut, so an org with harness rules needs it whole.
-    fn first_message_chars(&self) -> usize {
-        if self.harness.is_empty() {
-            FIRST_MESSAGE_LEN
-        } else {
-            0
-        }
-    }
 }
 
 /// Save refuses duplicate agents; for older stored duplicates the first rule wins.
@@ -1959,19 +1965,17 @@ fn normalize_latest_session_hits(
             .get("agent_name")
             .and_then(|value| value.as_str())
             .and_then(|agent| rules.harness.get(agent));
-        // The summary query cut the prompt to its first user message. Hide harness text
-        // before the final cut, or a long wrapper pushes the request past it.
-        let full = hit
-            .get("gen_ai_input_messages")
-            .and_then(json::Value::as_str)
-            .and_then(|text| {
-                let max_len = if patterns.is_some() {
+        // Hide harness text before the cut, or a long wrapper pushes the request past it.
+        let full = hit.get("gen_ai_input_messages").and_then(|value| {
+            extract_first_user_message(
+                value,
+                if patterns.is_some() {
                     usize::MAX
                 } else {
                     FIRST_MESSAGE_LEN
-                };
-                truncate_message(text.to_string(), max_len)
-            });
+                },
+            )
+        });
         let (first_user_message, hidden, only) = match (full, patterns) {
             (Some(text), Some(patterns)) => {
                 let stripped = config::meta::gen_ai::strip_harness(&text, patterns);
@@ -2088,6 +2092,117 @@ fn session_title(request: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
+fn truncate_message(value: String, max_len: usize) -> Option<String> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    Some(value.chars().take(max_len).collect())
+}
+
+fn content_value_to_text(value: &json::Value) -> Option<String> {
+    match value {
+        json::Value::Null => None,
+        json::Value::Bool(value) => Some(value.to_string()),
+        json::Value::Number(value) => Some(value.to_string()),
+        json::Value::String(value) => (!value.trim().is_empty()).then(|| value.to_string()),
+        json::Value::Array(values) => {
+            let parts: Vec<String> = values.iter().filter_map(content_value_to_text).collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        json::Value::Object(value) => {
+            if let Some(part_type) = value.get("type").and_then(|value| value.as_str()) {
+                if part_type == "text" {
+                    return value
+                        .get("content")
+                        .or_else(|| value.get("text"))
+                        .and_then(content_value_to_text);
+                }
+                return None;
+            }
+
+            value
+                .get("text")
+                .or_else(|| value.get("content"))
+                .or_else(|| value.get("parts"))
+                .and_then(content_value_to_text)
+        }
+    }
+}
+
+fn any_value_to_text(value: &json::Value) -> Option<String> {
+    content_value_to_text(value).or_else(|| match value {
+        json::Value::Null => None,
+        json::Value::Array(value) if value.is_empty() => None,
+        json::Value::Object(value) if value.is_empty() => None,
+        _ => json::to_string(value).ok(),
+    })
+}
+
+/// Extract the first user message from an OTEL `gen_ai_input_messages` AnyValue.
+fn extract_first_user_message(value: &json::Value, max_len: usize) -> Option<String> {
+    match value {
+        json::Value::Null => None,
+        json::Value::String(value) => match json::from_str::<json::Value>(value) {
+            Ok(json::Value::String(parsed)) => truncate_message(parsed, max_len),
+            Ok(parsed) => extract_first_user_message(&parsed, max_len),
+            Err(_) => truncate_message(value.to_string(), max_len),
+        },
+        json::Value::Array(values) => {
+            let contains_messages = values.iter().any(|value| {
+                value
+                    .as_object()
+                    .is_some_and(|value| value.contains_key("role"))
+            });
+
+            if contains_messages {
+                for message in values {
+                    let Some(message) = message.as_object() else {
+                        continue;
+                    };
+                    let role = message
+                        .get("role")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    if !role.eq_ignore_ascii_case("user") && !role.eq_ignore_ascii_case("human") {
+                        continue;
+                    }
+
+                    if let Some(content) = message
+                        .get("content")
+                        .or_else(|| message.get("text"))
+                        .or_else(|| message.get("parts"))
+                        .and_then(content_value_to_text)
+                        .and_then(|value| truncate_message(value, max_len))
+                    {
+                        return Some(content);
+                    }
+                }
+                return None;
+            }
+
+            any_value_to_text(value).and_then(|value| truncate_message(value, max_len))
+        }
+        json::Value::Object(value) => {
+            if let Some(messages) = value.get("messages").or_else(|| value.get("contents")) {
+                return extract_first_user_message(messages, max_len);
+            }
+
+            if let Some(role) = value.get("role").and_then(|value| value.as_str())
+                && !role.eq_ignore_ascii_case("user")
+                && !role.eq_ignore_ascii_case("human")
+            {
+                return None;
+            }
+
+            any_value_to_text(&json::Value::Object(value.clone()))
+                .and_then(|value| truncate_message(value, max_len))
+        }
+        json::Value::Bool(_) | json::Value::Number(_) => {
+            any_value_to_text(value).and_then(|value| truncate_message(value, max_len))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -2111,19 +2226,19 @@ mod tests {
         session_ids: &[String],
         validated: &super::super::schema_compat::ValidatedLlmSchema,
     ) -> String {
-        build_latest_sessions_sql(stream_name, session_ids, None, FIRST_MESSAGE_LEN, validated)
+        build_latest_sessions_sql(stream_name, session_ids, None, validated)
     }
 
     // The agent's harness text is hidden before the 400-character cut.
     #[test]
     fn session_hits_hide_the_agents_harness_text_and_take_a_title() {
         let wrapper = format!("<system-reminder>{}</system-reminder>", "x".repeat(600));
-        // The summary query hands over the first user message, already cut out of the prompt.
-        let request = format!("{wrapper}\nFix the Thread durations in the trace view please");
+        // The summary query hands over the first user message as a one-message prompt.
+        let messages = json!([{"role": "user", "content": format!("{wrapper}\nFix the Thread durations in the trace view please")}]).to_string();
         let hits = vec![
-            json!({"session_id": "a", "agent_name": "omp", "gen_ai_input_messages": request.clone()}),
-            json!({"session_id": "b", "agent_name": "support-bot", "gen_ai_input_messages": request}),
-            json!({"session_id": "c", "agent_name": "omp", "gen_ai_input_messages": "<job>nightly</job>"}),
+            json!({"session_id": "a", "agent_name": "omp", "gen_ai_input_messages": messages.clone()}),
+            json!({"session_id": "b", "agent_name": "support-bot", "gen_ai_input_messages": messages}),
+            json!({"session_id": "c", "agent_name": "omp", "gen_ai_input_messages": r#"[{"role":"user","content":"<job>nightly</job>"}]"#}),
         ];
         let mut rules = SessionReadRules {
             title: config::meta::gen_ai::SessionTitleMode::FirstRequest,
@@ -2344,10 +2459,12 @@ mod tests {
         assert!(sql.contains("sum(gen_ai_usage_input_tokens) as gen_ai_usage_input_tokens"));
         assert!(sql.contains("sum(gen_ai_usage_total_tokens) as gen_ai_usage_total_tokens"));
         assert!(sql.contains("array_agg(DISTINCT user_id)"));
-        // The prompt is cut to its first user message before it is aggregated.
+        // Only the prompt's first user message is aggregated, wrapped as a one-message prompt.
         assert!(sql.contains(
-            "FIRST_VALUE(gen_ai_first_user_message(gen_ai_input_messages, 400) \
-             ORDER BY start_time ASC)"
+            "FIRST_VALUE(COALESCE(\
+             '[' || json_array_first(gen_ai_input_messages, 'role', 'user') || ']', \
+             '[' || json_array_first(gen_ai_input_messages, 'role', 'human') || ']', \
+             gen_ai_input_messages) ORDER BY start_time ASC)"
         ));
         assert!(!sql.contains("array_agg(DISTINCT trace_id)"));
         // Unscoped, no trace id reaches the query text.
@@ -3256,7 +3373,7 @@ mod tests {
                 "start_time": 100,
                 "end_time": 300,
                 "zo_sql_timestamp": 300,
-                "gen_ai_input_messages": "show me the weather",
+                "gen_ai_input_messages": r#"[{"role":"user","content":"show me the weather"}]"#,
                 "user_ids": ["zeta", "alpha", "zeta", ""]
             }),
             json!({
@@ -3280,6 +3397,96 @@ mod tests {
         assert_eq!(normalized[1]["session_id"], "session-1");
         assert!(normalized[0].get("zo_sql_timestamp").is_none());
         assert!(normalized[0].get("gen_ai_input_messages").is_none());
+    }
+
+    #[test]
+    fn test_extract_first_user_message_basic() {
+        let messages = json::json!([
+            {"role": "system", "content": "You are helpful"},
+            {"role": "user", "content": "Hello, how are you doing today?"},
+            {"role": "assistant", "content": "I'm fine, thanks!"}
+        ]);
+        let result = extract_first_user_message(&messages, 30);
+        assert_eq!(result, Some("Hello, how are you doing today".to_string()));
+    }
+
+    #[test]
+    fn test_extract_first_user_message_trim_to_length() {
+        let messages = json::json!([
+            {"role": "user", "content": "short"}
+        ]);
+        let result = extract_first_user_message(&messages, 30);
+        assert_eq!(result, Some("short".to_string()));
+    }
+
+    #[test]
+    fn test_extract_first_user_message_empty() {
+        assert_eq!(extract_first_user_message(&json::json!([]), 30), None);
+        assert_eq!(
+            extract_first_user_message(&json::json!([{"role": "assistant", "content": "hi"}]), 30),
+            None
+        );
+    }
+
+    #[test]
+    fn test_extract_first_user_message_case_insensitive_role() {
+        let messages = json::json!([
+            {"role": "User", "content": "Hello"}
+        ]);
+        let result = extract_first_user_message(&messages, 30);
+        assert_eq!(result, Some("Hello".to_string()));
+    }
+
+    #[test]
+    fn test_extract_first_user_message_from_plain_string_any_value() {
+        let result = extract_first_user_message(&json::json!("plain input"), 30);
+        assert_eq!(result, Some("plain input".to_string()));
+    }
+
+    #[test]
+    fn test_extract_first_user_message_from_scalar_any_values() {
+        assert_eq!(
+            extract_first_user_message(&json::json!(42), 30),
+            Some("42".to_string())
+        );
+        assert_eq!(
+            extract_first_user_message(&json::json!(false), 30),
+            Some("false".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_first_user_message_from_json_encoded_scalar() {
+        let result = extract_first_user_message(&json::json!("\"encoded input\""), 30);
+        assert_eq!(result, Some("encoded input".to_string()));
+    }
+
+    #[test]
+    fn test_extract_first_user_message_from_json_encoded_messages() {
+        let input = json::json!(r#"[{"role":"user","content":"encoded message"}]"#);
+        let result = extract_first_user_message(&input, 30);
+        assert_eq!(result, Some("encoded message".to_string()));
+    }
+
+    #[test]
+    fn test_extract_first_user_message_from_otel_parts() {
+        let messages = json::json!([
+            {
+                "role": "user",
+                "parts": [
+                    {"type": "text", "content": "Weather in Paris?"}
+                ]
+            }
+        ]);
+        let result = extract_first_user_message(&messages, 30);
+        assert_eq!(result, Some("Weather in Paris?".to_string()));
+    }
+
+    #[test]
+    fn test_extract_first_user_message_from_unstructured_object_any_value() {
+        let input = json::json!({"prompt": "hello"});
+        let result = extract_first_user_message(&input, 30);
+        assert_eq!(result, Some("{\"prompt\":\"hello\"}".to_string()));
     }
 
     #[test]
@@ -3338,19 +3545,12 @@ mod tests {
         let scope = "trace_id IN ('t1', 't2')";
         let scoped_spans = format!(" FROM \"bench_traces\" WHERE {scope}");
 
-        let summary = build_latest_sessions_sql(
-            "bench_traces",
-            &["s1".to_string()],
-            Some(scope),
-            0,
-            &validated,
-        );
+        let summary =
+            build_latest_sessions_sql("bench_traces", &["s1".to_string()], Some(scope), &validated);
         let parts = split_per_trace(&summary);
         assert!(parts.per_trace.ends_with(&scoped_spans), "{summary}");
         assert_eq!(parts.kept, "max(gen_ai_conversation_id) IN ('s1')");
         assert_eq!(parts.tail, "GROUP BY session_id");
-        // Zero keeps the whole first user message, for harness rules to cut.
-        assert!(summary.contains("gen_ai_first_user_message(gen_ai_input_messages, 0)"));
 
         for field in [
             LatestSessionSortField::EndTime,
@@ -3417,16 +3617,20 @@ mod tests {
             )
         };
         assert!(details(&validated).contains(
-            "FIRST_VALUE(gen_ai_turn_request(gen_ai_input_messages) ORDER BY start_time ASC) \
+            "FIRST_VALUE(COALESCE(\
+             json_array_from_last(gen_ai_input_messages, 'role', 'user'), \
+             json_array_from_last(gen_ai_input_messages, 'role', 'human'), \
+             gen_ai_input_messages) ORDER BY start_time ASC) \
              FILTER (WHERE gen_ai_input_messages IS NOT NULL AND gen_ai_input_messages != '') \
              as gen_ai_input_messages"
         ));
         let mut legacy = super::super::schema_compat::ValidatedLlmSchema::fallback(false);
         legacy.has_input_messages = true;
-        assert!(
-            details(&legacy)
-                .contains("FIRST_VALUE(gen_ai_turn_request(llm_input) ORDER BY start_time ASC)")
-        );
+        assert!(details(&legacy).contains(
+            "FIRST_VALUE(COALESCE(json_array_from_last(llm_input, 'role', 'user'), \
+             json_array_from_last(llm_input, 'role', 'human'), llm_input) \
+             ORDER BY start_time ASC)"
+        ));
     }
 
     #[test]
