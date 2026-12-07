@@ -447,10 +447,9 @@ const SESSION_TRACE_ID_LIMIT: i64 = 50_000;
 /// Most trace ids a session query names; past it the query reads every trace.
 const SESSION_TRACE_SCOPE_LIMIT: usize = SESSION_TRACE_ID_LIMIT as usize;
 
-/// Most trace ids named as an `IN` list. A list can use the trace id index, but every
-/// planning pass walks its items on each node: a thousand ids already add a tenth of a
-/// second per scan, ten thousand add seconds. A longer list is named as one literal set.
-const SESSION_TRACE_IN_LIMIT: usize = 500;
+/// Most trace ids named as an `IN` list: each id costs an index lookup per file, so a longer
+/// list is named as one literal set, which the scan tests against a hash set.
+const SESSION_TRACE_IN_LIMIT: usize = 50;
 
 /// Rows a window holds per session trace before naming the traces is worth it.
 const SESSION_SCOPE_ROWS_PER_TRACE: usize = 100;
@@ -3497,7 +3496,7 @@ mod tests {
             trace_scope(&ids(2)).as_deref(),
             Some(traces::session::trace_id_predicate(&ids(2)).as_str())
         );
-        // An IN list that long takes the planner seconds; one literal does not.
+        // Past the limit every id costs an index lookup per file; one literal does not.
         let many = ids(SESSION_TRACE_IN_LIMIT + 1);
         let scope = trace_scope(&many).unwrap();
         assert!(
