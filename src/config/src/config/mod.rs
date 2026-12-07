@@ -205,7 +205,8 @@ pub type RwBTreeMap<K, V> = tokio::sync::RwLock<BTreeMap<K, V>>;
 // 191: move the system templates from the default org to _meta.
 // 192: drop the old secret store tables and columns incl. organizations.org_incarnation;
 // rename `credential_values` back to `llm_secrets`.
-pub const DB_SCHEMA_VERSION: u64 = 192;
+// 193: create org_secrets and org_secret_backends, the secret store tables.
+pub const DB_SCHEMA_VERSION: u64 = 193;
 pub const DB_SCHEMA_KEY: &str = "/db_schema_version/";
 
 // global version variables

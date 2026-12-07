@@ -326,6 +326,7 @@ mod m20261231_000004_add_autoresolve_run_declined_by;
 mod m20261231_000005_create_security_entity_evaluations;
 mod m20261231_000006_move_system_templates_to_meta;
 mod m20261231_000007_drop_old_secret_store;
+mod m20261231_000008_create_org_secrets;
 /// Shared body of the two `folder_id` migrations above; not a migration itself.
 mod workflow_folder_id;
 
@@ -568,6 +569,16 @@ pub(crate) async fn create_ai_memory_tables(db: &sea_orm::DatabaseConnection) ->
         .await?;
     m20261127_000004_ai_memory_replication::Migration
         .up(&manager)
+        .await
+}
+
+/// The secret store tables, for tests in any crate.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn create_secret_store_tables_for_test(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<(), DbErr> {
+    m20261231_000008_create_org_secrets::Migration
+        .up(&SchemaManager::new(db))
         .await
 }
 
@@ -1088,6 +1099,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261231_000005_create_security_entity_evaluations::Migration),
             Box::new(m20261231_000006_move_system_templates_to_meta::Migration),
             Box::new(m20261231_000007_drop_old_secret_store::Migration),
+            Box::new(m20261231_000008_create_org_secrets::Migration),
         ]
     }
 }
@@ -1266,6 +1278,7 @@ mod tests {
         (190, "m20261231_000005_create_security_entity_evaluations"),
         (191, "m20261231_000006_move_system_templates_to_meta"),
         (192, "m20261231_000007_drop_old_secret_store"),
+        (193, "m20261231_000008_create_org_secrets"),
     ];
 
     // Two branches that each claim the next version merge cleanly, so a reused number must fail
@@ -1383,6 +1396,10 @@ mod tests {
             (
                 "m20261231_000006_move_system_templates_to_meta",
                 "m20261231_000007_drop_old_secret_store",
+            ),
+            (
+                "m20261231_000007_drop_old_secret_store",
+                "m20261231_000008_create_org_secrets",
             ),
             (
                 "m20261224_000001_delete_cli_ai_toolsets",
